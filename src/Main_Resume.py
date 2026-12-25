@@ -8,6 +8,8 @@ import argparse
 import random
 import threading
 import time
+import zipfile
+import xml.etree.ElementTree as ET
 from datetime import date
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -747,6 +749,31 @@ def _collect_docx_text(doc):
 
     return '\n'.join(lines)
 
+def extract_docx_all_text(file_path: str) -> str:
+    """Extract all text from .docx XML parts, including text boxes and DrawingML shapes."""
+    parts = []
+    with zipfile.ZipFile(file_path) as z:
+        xml_files = [
+            name for name in z.namelist()
+            if name.startswith("word/") and name.endswith(".xml")
+            and (
+                name == "word/document.xml"
+                or name.startswith("word/header")
+                or name.startswith("word/footer")
+                or name.startswith("word/footnote")
+                or name.startswith("word/endnote")
+            )
+        ]
+        for name in sorted(xml_files):
+            root = ET.fromstring(z.read(name))
+            for elem in root.iter():
+                tag = elem.tag.split("}")[-1]
+                if tag in ("t",) and elem.text:   # catches w:t (incl. w:txbxContent) and a:t (shapes)
+                    parts.append(elem.text)
+                elif tag in ("p", "tr", "br"):
+                    parts.append("\n")
+    return "".join(parts)
+
 def _normalize_phone_candidate(raw):
     if not raw:
         return None
@@ -826,9 +853,7 @@ def extract_text(path):
                 error = f"pdfminer error: {str(pdf_err)[:100]}"
 
         elif ext == '.docx':
-            if not DOCX_AVAILABLE:
-                error = "python-docx not installed"
-            else:
+            if DOCX_AVAILABLE:
                 try:
                     doc  = Document(path)
                     text = _collect_docx_text(doc)
@@ -836,6 +861,18 @@ def extract_text(path):
                         error = "DOCX extraction returned empty text"
                 except Exception as docx_err:
                     error = f"python-docx error: {str(docx_err)[:100]}"
+            else:
+                error = "python-docx not installed"
+
+            if not text or not text.strip():
+                try:
+                    xml_text = extract_docx_all_text(path)
+                    if xml_text and xml_text.strip():
+                        text  = xml_text
+                        error = None
+                except Exception as xml_err:
+                    if not error:
+                        error = f"docx XML error: {str(xml_err)[:100]}"
 
         elif ext == '.doc':
             if TEXTRACT_AVAILABLE:
@@ -6673,6 +6710,21 @@ def _extract_resume_record(fname, process_folder, skill_source, skills_list,
         text           = restore_section_breaks(text)
         
         email          = extract_email_from_resume(text)
+        contact_number = extract_contact_number(text)
+        if (
+            os.path.splitext(fname)[1].lower() == '.docx'
+            and (not email or not contact_number)
+        ):
+            try:
+                docx_xml_text = _clean_extracted_text(extract_docx_all_text(path))
+                if docx_xml_text:
+                    combined_text = f"{text}\n{docx_xml_text}" if text else docx_xml_text
+                    if not email:
+                        email = extract_email_from_resume(combined_text)
+                    if not contact_number:
+                        contact_number = extract_contact_number(combined_text)
+            except Exception:
+                pass
         name           = extract_name(text)
         if _is_suspicious_extracted_name(name):
             contextual_name = _recover_name_from_designation_context(text)
@@ -6691,7 +6743,6 @@ def _extract_resume_record(fname, process_folder, skill_source, skills_list,
             filename_name = _derive_name_from_filename(fname)
             if filename_name and not _is_suspicious_extracted_name(filename_name):
                 name = filename_name
-        contact_number = extract_contact_number(text)
         dob            = extract_dob(text)           # ← NEW
 
         if fast_response:
